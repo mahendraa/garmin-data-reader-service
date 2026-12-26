@@ -64,6 +64,15 @@ class Store:
         self._q("delete from public.activity_splits where activity_id = %(a)s and km_index > %(n)s",
                 {'a': activity_id, 'n': len(splits)})
 
+    def has_detail(self, activity_id):
+        return bool(self._q("select 1 as x from public.activity_details where activity_id = %(a)s limit 1",
+                            {'a': activity_id}))
+
+    def save_detail(self, activity_id, detail):
+        self._q("insert into public.activity_details (activity_id, fit_data) values (%(a)s, %(d)s::jsonb) "
+                "on conflict (activity_id) do update set fit_data = excluded.fit_data, updated_at = now()",
+                {'a': activity_id, 'd': json.dumps(detail)})
+
     def mark_connection(self, runner_id, status, cursor=None, error=None, synced=False):
         self._q("update public.garmin_connections set status = %(s)s, last_error = %(e)s, "
                 "sync_cursor = coalesce(%(c)s, sync_cursor), "

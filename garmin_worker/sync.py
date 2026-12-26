@@ -3,7 +3,7 @@ twice changes nothing. New rows start as import_state 'new'; only the user impor
 import logging
 from datetime import date, datetime, timedelta
 
-from . import mapping, splits
+from . import fit_detail, mapping, splits
 from .garmin_client import GarminAuthError, GarminError
 
 log = logging.getLogger('garmin_worker')
@@ -37,7 +37,8 @@ def run_sync(cfg, store, client):
     if conn['status'] == 'paused':
         store.finish_requests(ids, False, 'Garmin sync is paused for this runner.')
         return {'ok': False, 'error': 'paused'}
-    stats = {'seen': 0, 'new': 0, 'updated': 0, 'splits': 0, 'skipped': 0, 'split_errors': 0}
+    stats = {'seen': 0, 'new': 0, 'updated': 0, 'details': 0, 'splits': 0,
+             'skipped': 0, 'detail_errors': 0, 'split_errors': 0}
     try:
         client.authenticate()
         start, end = window(conn['sync_cursor'], cfg.backfill_days)
@@ -56,17 +57,26 @@ def run_sync(cfg, store, client):
                 newest = row['start_time_local']
             want = cfg.splits_mode == 'all' or (cfg.splits_mode == 'candidates'
                                                 and mapping.is_time_trial_candidate(row['distance_m']))
-            if want and not store.has_splits(activity_id):
+            need_detail = not store.has_detail(activity_id)
+            need_splits = want and not store.has_splits(activity_id)
+            if need_detail or need_splits:
                 try:
-                    result = splits.fit_splits(client.download_fit(row['garmin_activity_id']))
-                    if result:
+                    fit_bytes = client.download_fit(row['garmin_activity_id'])
+                    if need_detail:
+                        store.save_detail(activity_id, fit_detail.decode(fit_bytes))
+                        stats['details'] += 1
+                    result = splits.fit_splits(fit_bytes) if need_splits else []
+                    if need_splits and result:
                         store.save_splits(activity_id, result)
                         stats['splits'] += 1
                 except GarminAuthError:
                     raise
                 except Exception as e:      # one bad FIT file must not stop the whole sync
-                    stats['split_errors'] += 1
-                    log.warning('splits failed for activity %s: %s', row['garmin_activity_id'], scrub(e, cfg.api_key))
+                    if need_detail:
+                        stats['detail_errors'] += 1
+                    if need_splits:
+                        stats['split_errors'] += 1
+                    log.warning('FIT processing failed for activity %s: %s', row['garmin_activity_id'], scrub(e, cfg.api_key))
         store.mark_connection(cfg.runner_id, 'active', cursor=newest, synced=True)
         store.finish_requests(ids, True)
         log.info('sync ok: %s', stats)

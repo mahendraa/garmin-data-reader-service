@@ -4,7 +4,7 @@ A separate service from Running Tracker. It pulls your running activities from t
 into the shared Supabase database. The tracker app and the MCP server only read what it writes.
 
 ```
-Garmin Personal API  -->  this worker  -->  Supabase (activities, activity_splits)  -->  Running Tracker
+Garmin Personal API  -->  this worker  -->  Supabase (activities, activity_splits, activity_details)
                               ^
               sync_requests queue (from the app or the MCP)
 ```
@@ -14,10 +14,12 @@ Garmin Personal API  -->  this worker  -->  Supabase (activities, activity_split
 - Gets a fresh 24 h token from your key on every run (no refresh tokens exist).
 - Reads running activities newest first, 99 per page, from the last `BACKFILL_DAYS` on the first run and
   from a few days before the last sync afterwards.
-- Saves a short whitelist of fields only. Garmin's response includes your name, profile picture, place names
-  and coordinates; none of those are stored.
-- For runs that could be a 5 km or 10 km time trial (5.0 to 5.6 km, 10.0 to 10.8 km), downloads the FIT file
-  and computes per-km splits by interpolating the time at each exact 1000 m mark. Checked against Garmin
+- Saves a short, private summary from Garmin's activity-list response. Garmin's response includes profile
+  information and place fields; none of those are copied into the summary.
+- Downloads the original FIT activity for each run and stores every decoded FIT data message in
+  `activity_details.fit_data` (named fields, values and units). This includes whatever session, lap,
+  timestamped sensor, GPS and developer fields the device recorded. Those fields vary by watch and sensors.
+- Computes per-km splits for configured candidates from the FIT record stream. Checked against Garmin
   Connect's lap table on a real run: within about 1 second.
 - New rows are `import_state = 'new'`. The worker cannot change that column. The app's review and import
   screen is a separate follow-up; until it exists, review/import is not available in the app.
@@ -30,7 +32,8 @@ Only in this service's environment (`.env`, or your host's secret store).
   Garmin tables, and only specific columns.
 
 ## Setup
-1. In the Running Tracker Supabase project, run `0012_garmin_sync.sql`, then `0013_garmin_worker_role.sql`.
+1. In the Running Tracker Supabase project, run `0012_garmin_sync.sql`, `0013_garmin_worker_role.sql`,
+   then `0014_garmin_activity_details.sql`.
 2. Set the role's password yourself (not in git): `alter role garmin_sync with password '<long random>';`
 3. Tell the system which runner is you and that you use the Personal API:
    ```sql
@@ -44,6 +47,13 @@ Only in this service's environment (`.env`, or your host's secret store).
 
 Check results: `select status, last_synced_at, last_error from garmin_connections;`
 and `select count(*) from activities;`
+
+To populate detail rows for activities synced before this change, set the connection's `sync_cursor` to
+`null` and run a sync with `BACKFILL_DAYS` set to the history window you want. The worker re-reads those
+summaries and downloads FIT files only for activities that do not already have an `activity_details` row.
+
+FIT detail can include exact GPS positions and health-related sensor data. Keep access to `activity_details`
+restricted to the runner and use the compact `activities` table for ordinary tracker screens.
 
 ## Key expiry
 When Garmin rejects the key, the connection goes to `status = 'error'` with a clear `last_error`, and
