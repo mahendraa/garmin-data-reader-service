@@ -22,6 +22,10 @@ class GarminError(Exception):
     pass
 
 
+class GarminTransientError(GarminError):
+    """The upstream request still failed after its HTTP retry budget."""
+
+
 def extract_token(body, ctype=''):
     text = body.decode('utf-8', 'replace').strip()
     if _TOKEN_RE.match(text):
@@ -60,7 +64,8 @@ class GarminClient:
                 with urllib.request.urlopen(req, timeout=60) as r:
                     return r.status, dict(r.headers), r.read()
             except urllib.error.HTTPError as e:
-                code, body = e.code, e.read() or b''
+                code = e.code
+                e.close()
                 if code in (401, 403):
                     raise GarminAuthError(f'Garmin rejected the credentials (HTTP {code})')
                 if code == 429 or code >= 500:
@@ -69,12 +74,13 @@ class GarminClient:
                         wait = int(retry_after) if retry_after and retry_after.isdigit() else 2 ** attempt * 2
                         self._sleep(min(wait, 120))
                         continue
+                    raise GarminTransientError(f'Garmin returned HTTP {code} for {path}')
                 raise GarminError(f'Garmin returned HTTP {code} for {path}')
-            except urllib.error.URLError as e:
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
                 if attempt < self.max_attempts:
                     self._sleep(2 ** attempt)
                     continue
-                raise GarminError(f'Could not reach Garmin: {e.reason}')
+                raise GarminTransientError(f'Could not reach Garmin: {getattr(e, "reason", e)}')
         raise GarminError('unreachable')
 
     def authenticate(self):

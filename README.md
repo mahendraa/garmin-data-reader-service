@@ -11,6 +11,14 @@ Garmin Personal API  -->  this worker  -->  Supabase (activities, activity_split
 
 ## What it does
 - Every `SYNC_INTERVAL_MINUTES`, and whenever a row is waiting in `sync_requests`, it runs one sync.
+- Use a direct database connection or the Supabase session pooler. A PostgreSQL session lock lets
+  only one worker sync a runner at a time and releases when the worker disconnects. Stop older
+  workers before starting this version because they do not take the lock.
+- The worker also picks up abandoned running requests after `STALE_REQUEST_SECONDS` (900 by
+  default). A reclaimed request gets a new start timestamp so late completion cannot overwrite it.
+- If Garmin listing or token exchange still fails transiently after HTTP retries, the worker
+  retries the sync after 15 and 60 seconds, with the same claims and original cursor. Authentication
+  failures and exhausted retries end the request with an error.
 - Gets a fresh 24 h token from your key on every run (no refresh tokens exist).
 - Reads running activities newest first, 99 per page, from the last `BACKFILL_DAYS` on the first run and
   from a few days before the last sync afterwards.
@@ -21,6 +29,8 @@ Garmin Personal API  -->  this worker  -->  Supabase (activities, activity_split
   timestamped sensor, GPS and developer fields the device recorded. Those fields vary by watch and sensors.
 - Computes per-km splits for configured candidates from the FIT record stream. Checked against Garmin
   Connect's lap table on a real run: within about 1 second.
+- Saves a run's whole split set in one database statement, including removal of any obsolete tail.
+  A split write error leaves the previous set and the sync cursor intact so the next pass can retry.
 - New rows are `import_state = 'new'`. The worker cannot change that column. The app's review and import
   screen is a separate follow-up; until it exists, review/import is not available in the app.
 - Safe to run twice: it upserts by `garmin_activity_id` and never overwrites your import or ignore choices.
@@ -48,12 +58,46 @@ Only in this service's environment (`.env`, or your host's secret store).
 Check results: `select status, last_synced_at, last_error from garmin_connections;`
 and `select count(*) from activities;`
 
-To populate detail rows for activities synced before this change, set the connection's `sync_cursor` to
-`null` and run a sync with `BACKFILL_DAYS` set to the history window you want. The worker re-reads those
-summaries and downloads FIT files only for activities that do not already have an `activity_details` row.
+## Historical backfill and reconciliation
+
+Use inclusive watch-local dates in a range of up to 366 days:
+
+```sh
+docker compose run --rm garmin-worker python -m garmin_worker --reconcile 2026-01-01 2026-03-31
+docker compose run --rm garmin-worker python -m garmin_worker --backfill 2026-01-01 2026-03-31
+```
+
+`--reconcile` reports missing runs, changed summaries, and missing FIT details or split sets on matched
+runs. It also reports stored runs Garmin did not return in that window. `--backfill` applies the
+repairs and saves newly discovered runs for review. It keeps stored-only runs, existing FIT details
+and split sets, and import or ignore choices. Both modes leave the normal sync cursor, connection
+status and request queue alone. Rerun the same range after a failure to pick up unfinished repairs.
 
 FIT detail can include exact GPS positions and health-related sensor data. Keep access to `activity_details`
 restricted to the runner and use the compact `activities` table for ordinary tracker screens.
+
+## Sync health monitoring
+
+Docker Compose polls this read-only probe every minute and reports the result in
+`docker compose ps`. Other deployments can schedule the same command or invoke it on demand:
+
+```sh
+python -m garmin_worker --health-check
+```
+
+The probe needs the database login and runner ID. It does not call Garmin or require a Garmin API key.
+It returns JSON with the last successful sync, overdue queue counts and reason codes.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Healthy |
+| 1 | Sync is failed, stale, never completed, missing its connection, paused, or has overdue work |
+| 2 | The database check could not complete |
+
+Set `HEALTH_MAX_SYNC_AGE_SECONDS` to override the default of twice the scheduled sync interval plus
+five minutes. `HEALTH_MAX_PENDING_AGE_SECONDS` defaults to the longer of five minutes or four poll
+intervals. Running requests use `STALE_REQUEST_SECONDS`, the same age used by queue recovery. A healthy
+sync clears the failure once overdue work has finished. Historical error requests are retained for review.
 
 ## Key expiry
 When Garmin rejects the key, the connection goes to `status = 'error'` with a clear `last_error`, and

@@ -8,8 +8,9 @@ import zipfile
 import http.server
 import urllib.parse
 from datetime import datetime
+from pathlib import Path
 
-sys.path.insert(0, '/home/claude/running-tracker/tools/garmin-validate')
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'running-tracker/tools/garmin-validate'))
 from test_validate import make_fit      # synthetic FIT encoder (tested in the validate tool)
 
 TOKEN = 'aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbb.cccccccccccccccc'
@@ -55,6 +56,9 @@ class Mock(http.server.BaseHTTPRequestHandler):
             return self._send(401, b'no token')
         if u.path.endswith('/activities/search/activities'):
             s.setdefault('searches', []).append(q)
+            if s.get('search_failures', 0):
+                s['search_failures'] -= 1
+                return self._send(503, b'temporarily unavailable')
             if s.get('rate_limit_once') and not s.get('rate_limited'):
                 s['rate_limited'] = True
                 return self._send(429, b'slow down')
@@ -135,6 +139,8 @@ class PsqlCursor:
 
 
 class PsqlConn:
+    closed = False
+
     def __init__(self, port):
         self.port = port
 

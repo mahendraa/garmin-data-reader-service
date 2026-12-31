@@ -4,14 +4,17 @@ import os
 import subprocess
 import sys
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import helpers as H
 from garmin_worker import mapping, splits, sync
-from garmin_worker.config import Config
-from garmin_worker.garmin_client import GarminAuthError, GarminClient, GarminError, extract_token
+from garmin_worker.config import Config, HealthConfig
+from garmin_worker.garmin_client import GarminAuthError, GarminClient, GarminError, GarminTransientError, extract_token
+from garmin_worker.history import parse_history_window, read_garmin_window, summary_changed
+from garmin_worker.health import check, describe
 from garmin_worker.store import Store
 
 PORT = os.environ.get('PGPORT')
@@ -19,6 +22,52 @@ NOSLEEP = lambda s: None
 
 
 class Unit(unittest.TestCase):
+    def test_health_errors_clear_after_recent_success_and_queue_recovery(self):
+        failed = {
+            'status': 'error', 'last_synced_at': datetime(2026, 12, 1, tzinfo=timezone.utc),
+            'sync_stale': True, 'overdue_pending_requests': 1, 'stale_running_requests': 2,
+        }
+        self.assertEqual(describe(failed)['reasons'], [
+            'sync_failed', 'sync_stale', 'pending_requests_overdue', 'running_requests_stale',
+        ])
+        recovered = {**failed, 'status': 'active', 'sync_stale': False,
+                     'overdue_pending_requests': 0, 'stale_running_requests': 0}
+        self.assertEqual(describe(recovered)['state'], 'healthy')
+        self.assertEqual(describe(recovered)['reasons'], [])
+        self.assertEqual(describe({**recovered, 'last_synced_at': None})['reasons'], ['never_synced'])
+        self.assertEqual(describe({**failed, 'status': 'paused'})['state'], 'paused')
+        self.assertEqual(describe({**recovered, 'status': None})['reasons'], ['connection_missing'])
+
+    def test_health_does_not_expose_database_error_details(self):
+        with patch('garmin_worker.health.connect', side_effect=ValueError('private connection details')):
+            code, report = check(HealthConfig('unused', 'unused', 3600, 300, 900))
+        self.assertEqual(code, 2)
+        self.assertEqual(report, {'state': 'unavailable', 'reasons': ['database_check_failed']})
+
+    def test_health_config_defaults_without_garmin_key(self):
+        with patch.dict(os.environ, {'DATABASE_URL': 'postgres://worker',
+                                     'GARMIN_RUNNER_ID': 'runner',
+                                     'SYNC_INTERVAL_MINUTES': '60', 'POLL_SECONDS': '120'}, clear=True):
+            cfg = HealthConfig.from_env()
+        self.assertEqual((cfg.max_sync_age_seconds, cfg.max_pending_age_seconds, cfg.stale_request_seconds),
+                         (7500, 480, 900))
+
+    def test_history_range(self):
+        self.assertEqual(parse_history_window('2024-01-01', '2024-12-31'),
+                         (date(2024, 1, 1), date(2024, 12, 31)))
+        for args in [('2026-02-30', '2026-03-01'), ('2026-01-02', '2026-01-01'),
+                     ('20260101', '2026-01-01'), ('2024-01-01', '2025-01-01')]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                parse_history_window(*args)
+
+    def test_history_comparison_handles_postgres_numeric_values(self):
+        from decimal import Decimal
+        incoming = mapping.to_row(H.item(1, dist=5200.1))
+        stored = {**incoming, 'distance_m': Decimal('5200.1'),
+                  'duration_s': Decimal(str(incoming['duration_s']))}
+        self.assertFalse(summary_changed(incoming, stored))
+        self.assertTrue(summary_changed(incoming, {**stored, 'distance_m': Decimal('5200.2')}))
+
     def test_token_shapes(self):
         self.assertEqual(extract_token(H.TOKEN.encode()), H.TOKEN)
         self.assertEqual(extract_token(('"%s"' % H.TOKEN).encode()), H.TOKEN)
@@ -82,6 +131,7 @@ class ClientAgainstMock(unittest.TestCase):
 
     def tearDown(self):
         self.srv.shutdown()
+        self.srv.server_close()
 
     def client(self, key=H.KEY):
         return GarminClient(self.base, key, pause_s=0, sleep=NOSLEEP)
@@ -99,6 +149,23 @@ class ClientAgainstMock(unittest.TestCase):
         c = self.client(); c.authenticate()
         self.assertGreater(len(list(c.list_running('2026-01-01', '2026-12-31'))), 0)
         self.assertEqual(len(self.state['searches']), 3)    # 429, retry page 1, page 2
+
+    def test_exhausted_http_retries_are_transient(self):
+        self.state['search_failures'] = 4
+        c = self.client(); c.authenticate()
+        with self.assertRaises(GarminTransientError):
+            list(c.list_running('2026-01-01', '2026-12-31'))
+        self.assertEqual(len(self.state['searches']), 4)
+
+    def test_historical_inventory_restarts_pagination_after_transient_failure(self):
+        self.state['search_failures'] = 4
+        self.state['items'] = [H.item(1, day='2026-12-01'), H.item(2, day='2026-12-02'),
+                               H.item(3, day='2026-12-03')]
+        delays = []
+        rows, skipped = read_garmin_window(self.client(), date(2026, 12, 1), date(2026, 12, 2), delays.append)
+        self.assertEqual(set(rows), {1, 2})
+        self.assertEqual(skipped, 0)
+        self.assertEqual(delays, [15])
 
     def test_bad_key(self):
         with self.assertRaises(GarminAuthError) as cm:
@@ -134,6 +201,7 @@ class Integration(unittest.TestCase):
 
     def tearDown(self):
         self.srv.shutdown()
+        self.srv.server_close()
 
     def run_once(self):
         return sync.run_sync(self.cfg, self.store, GarminClient(self.base, H.KEY, pause_s=0, sleep=NOSLEEP))
@@ -187,6 +255,20 @@ class Integration(unittest.TestCase):
         self.assertEqual((r['splits'], r['split_errors']), (1, 1))
         self.assertEqual(self.n("select count(*) from public.activities"), '124')
 
+    def test_failed_split_write_rolls_back_and_can_be_retried(self):
+        self.state['items'] = [H.item(500, dist=5230.0, day='2026-12-10')]
+        save = self.store.save_splits
+        with patch.object(self.store, 'save_splits',
+                          side_effect=lambda aid, values: save(aid, [*values[:-1], -1])):
+            result = self.run_once()
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['split_write_errors'], 1)
+        self.assertEqual(result['detail_errors'], 0)
+        self.assertEqual(self.n('select count(*) from public.activity_splits'), '0')
+        self.assertEqual(self.n('select sync_cursor is null from public.garmin_connections'), 't')
+        self.assertTrue(self.run_once()['ok'])
+        self.assertEqual(self.n('select count(*) from public.activity_splits'), '5')
+
     def test_auth_failure_then_recovery(self):
         self.su(f"insert into public.sync_requests(runner_id, source) values ('{self.RID}', 'app')")
         self.state['token_fail'] = True
@@ -212,11 +294,11 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.n("select count(*) from public.activities"), '0')
 
     def test_pending_and_claim(self):
-        self.assertEqual(self.store.pending_requests(self.RID), [])
+        self.assertEqual(self.store.pending_requests(self.RID, 900), [])
         self.su(f"insert into public.sync_requests(runner_id, source) values ('{self.RID}', 'mcp')")
-        self.assertEqual(len(self.store.pending_requests(self.RID)), 1)
+        self.assertEqual(len(self.store.pending_requests(self.RID, 900)), 1)
         self.run_once()
-        self.assertEqual(self.store.pending_requests(self.RID), [])
+        self.assertEqual(self.store.pending_requests(self.RID, 900), [])
 
 
 if __name__ == '__main__':
