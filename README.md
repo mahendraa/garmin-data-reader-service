@@ -104,6 +104,9 @@ When Garmin rejects the key, the connection goes to `status = 'error'` with a cl
 waiting requests are marked `error`. Create a new key, update `.env`, restart. The next sync clears the error.
 
 ## Tests
+
+The worker test suite generates its synthetic FIT file locally and runs in a standalone checkout.
+
 ```
 python3 tests/test_worker.py                      # unit tests + mock Garmin server
 PGPORT=<port> RUNNER_ID=<uuid> python3 tests/test_worker.py   # also integration against Postgres as garmin_sync

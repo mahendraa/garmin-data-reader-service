@@ -2,16 +2,13 @@ import io
 import json
 import re
 import subprocess
-import sys
 import threading
 import zipfile
 import http.server
 import urllib.parse
 from datetime import datetime
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'running-tracker/tools/garmin-validate'))
-from test_validate import make_fit      # synthetic FIT encoder (tested in the validate tool)
+from fit_fixture import make_fit
 
 TOKEN = 'aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbb.cccccccccccccccc'
 KEY = 'SECRET-KEY-DO-NOT-LOG'
